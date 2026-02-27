@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Particle Simulator</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      background: #fff;
+      overflow: hidden;
+    }
+    .container {
+      width: 955px;
+      height: 436px;
+      position: relative;
+      overflow: hidden;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <canvas id="canvas"></canvas>
+  </div>
+  <script>
+  (() => {
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d');
+    const container = canvas.parentElement;
+
+    const DPR = window.devicePixelRatio || 1;
+    const W = 955;
+    const H = 436;
+    canvas.width = W * DPR;
+    canvas.height = H * DPR;
+    ctx.scale(DPR, DPR);
+
+    const CX = W / 2;
+    const CY = H / 2;
+
+    // ─── Config ──────────────────────────────────────
+    const N = 650;
+    const DOT_R = 1.2;
+    const SPHERE_R = 135;
+    const FOV = 500;
+    const ROT_SPEED = 0.00012;
+
+    // What fraction joins the sphere (rest stay floating)
+    const JOIN_RATIO = 0.72;
+
+    // ─── Mouse ───────────────────────────────────────
+    const mouse = { x: CX, y: CY, inside: false };
+    container.addEventListener('mouseenter', () => { mouse.inside = true; });
+    container.addEventListener('mousemove', e => {
+      const r = container.getBoundingClientRect();
+      mouse.x = (e.clientX - r.left) * (W / r.width);
+      mouse.y = (e.clientY - r.top) * (H / r.height);
+      mouse.inside = true;
+    });
+    container.addEventListener('mouseleave', () => { mouse.inside = false; });
+
+    // ─── 3D ──────────────────────────────────────────
+    function proj(x, y, z) {
+      const s = FOV / (FOV + z);
+      return [CX + x * s, CY + y * s, s];
+    }
+
+    // ─── Per-particle ────────────────────────────────
+    const homeX = new Float32Array(N);
+    const homeY = new Float32Array(N);
+    const curX = new Float32Array(N);
+    const curY = new Float32Array(N);
+
+    // Sphere
+    const sph_theta = new Float32Array(N);
+    const sph_u = new Float32Array(N);     // cos(phi)
+    const sph_r = new Float32Array(N);
+
+    // Noise seeds
+    const nA = new Float32Array(N);
+    const nB = new Float32Array(N);
+    const nC = new Float32Array(N);
+
+    // Per-particle properties
+    const driftRadius = new Float32Array(N);   // 12-35px
+    const baseAlpha = new Float32Array(N);     // 0.35-1.0 (some lighter = depth feel)
+    const joins = new Uint8Array(N);           // 1 = joins sphere, 0 = stays floating
+    const stagger = new Float32Array(N);       // 0-1, delay before forming (wave effect)
+
+    // Blend: 0 = home, 1 = sphere
+    const blend = new Float32Array(N);
+
+    // ─── Init ────────────────────────────────────────
+    const M = 20; // margin
+    for (let i = 0; i < N; i++) {
+      homeX[i] = M + Math.random() * (W - M * 2);
+      homeY[i] = M + Math.random() * (H - M * 2);
+      curX[i] = homeX[i];
+      curY[i] = homeY[i];
+
+      sph_theta[i] = Math.random() * Math.PI * 2;
+      sph_u[i] = Math.random() * 2 - 1;
+      sph_r[i] = SPHERE_R * (0.85 + Math.random() * 0.3);
+
+      nA[i] = Math.random() * 999;
+      nB[i] = Math.random() * 999;
+      nC[i] = Math.random() * Math.PI * 2;
+
+      driftRadius[i] = 12 + Math.random() * 23;
+
+      // Opacity: most are solid black, some are lighter gray
+      baseAlpha[i] = 0.3 + Math.random() * 0.7;
+
+      joins[i] = Math.random() < JOIN_RATIO ? 1 : 0;
+
+      // Stagger: based on distance from center (closer = forms first)
+      const dx = homeX[i] - CX;
+      const dy = homeY[i] - CY;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      const maxDist = Math.sqrt(CX * CX + CY * CY);
+      stagger[i] = (dist / maxDist); // 0 = at center, 1 = at edges
+    }
+
+    // ─── Helpers ─────────────────────────────────────
+    function sineNoise(seed, t) {
+      return Math.sin(seed + t) * 0.55
+           + Math.sin(seed * 1.7 + t * 1.9) * 0.3
+           + Math.sin(seed * 0.4 + t * 0.6) * 0.15;
+    }
+
+    function sphereXYZ(i, time) {
+      const t = sph_theta[i] + time * ROT_SPEED;
+      const u = sph_u[i];
+      const r = sph_r[i];
+      const f = Math.sqrt(1 - u * u);
+      return [r * f * Math.cos(t), r * u, r * f * Math.sin(t)];
+    }
+
+    // Smooth step for cinematic easing
+    function smoothstep(x) {
+      x = Math.max(0, Math.min(1, x));
+      return x * x * (3 - 2 * x);
+    }
+
+    // ─── Global blend (0-1, drives formation) ────────
+    let globalBlend = 0;
+    const BLEND_IN_SPEED = 0.008;    // slow, cinematic ease in
+    const BLEND_OUT_SPEED = 0.012;
+
+    // ─── Cursor repulsion config ─────────────────────
+    const REPULSE_R = 100;
+    const REPULSE_STRENGTH = 30;
+
+    // ─── Update ──────────────────────────────────────
+    function update(time) {
+      // Ease global blend
+      const target = mouse.inside ? 1 : 0;
+      if (target > globalBlend) {
+        globalBlend += (target - globalBlend) * BLEND_IN_SPEED;
+      } else {
+        globalBlend += (target - globalBlend) * BLEND_OUT_SPEED;
+      }
+
+      const t = time * 0.00025; // drift time scale
+
+      for (let i = 0; i < N; i++) {
+        // ── Scattered position: home + gentle sine drift ──
+        const dR = driftRadius[i];
+        const sx = homeX[i] + sineNoise(nA[i], t) * dR;
+        const sy = homeY[i] + sineNoise(nB[i], t * 1.15) * dR;
+
+        if (!joins[i]) {
+          // Non-joining particles: always scattered
+          curX[i] = sx;
+          curY[i] = sy;
+          blend[i] = 0;
+          continue;
+        }
+
+        // ── Per-particle blend with stagger ──
+        // Particles closer to center form first
+        // stagger[i] is 0 (center) to 1 (edge)
+        // We offset the global blend by the stagger so edges lag behind
+        const effectiveBlend = Math.max(0, (globalBlend - stagger[i] * 0.4) / (1 - stagger[i] * 0.4));
+        const b = smoothstep(effectiveBlend);
+        blend[i] = b;
+
+        // ── Sphere target position ──
+        const [x3, y3, z3] = sphereXYZ(i, time);
+        const [px, py] = proj(x3, y3, z3);
+
+        // Tiny shimmer even when in sphere
+        const shimX = sineNoise(nA[i], t * 2) * 2.5;
+        const shimY = sineNoise(nB[i], t * 1.8) * 2.5;
+
+        // ── Blend scattered → sphere ──
+        let finalX = sx * (1 - b) + (px + shimX) * b;
+        let finalY = sy * (1 - b) + (py + shimY) * b;
+
+        // ── Cursor repulsion (when in sphere) ──
+        if (mouse.inside && b > 0.3) {
+          const dx = finalX - mouse.x;
+          const dy = finalY - mouse.y;
+          const dist = Math.sqrt(dx * dx + dy * dy);
+          if (dist < REPULSE_R && dist > 0.1) {
+            const force = Math.pow(1 - dist / REPULSE_R, 2) * REPULSE_STRENGTH * b;
+            finalX += (dx / dist) * force;
+            finalY += (dy / dist) * force;
+          }
+        }
+
+        curX[i] = finalX;
+        curY[i] = finalY;
+      }
+    }
+
+    // ─── Draw ────────────────────────────────────────
+    function draw(time) {
+      ctx.clearRect(0, 0, W, H);
+
+      // Compute z for depth sort
+      const zArr = new Float32Array(N);
+      for (let i = 0; i < N; i++) {
+        const [, , z] = sphereXYZ(i, time);
+        zArr[i] = z;
+      }
+
+      // Sort back to front
+      const idx = new Uint16Array(N);
+      for (let i = 0; i < N; i++) idx[i] = i;
+      idx.sort((a, b) => zArr[a] - zArr[b]);
+
+      for (let ii = 0; ii < N; ii++) {
+        const i = idx[ii];
+        const b = blend[i];
+
+        // Depth-based values when in sphere
+        const zNorm = (zArr[i] + SPHERE_R) / (SPHERE_R * 2); // 0=back, 1=front
+        const depthAlpha = 0.08 + zNorm * 0.92;
+        const depthSize = DOT_R * (0.5 + zNorm * 0.7);
+
+        // Shimmer: very subtle opacity pulse
+        const shimmer = 0.92 + Math.sin(time * 0.0015 + nC[i]) * 0.08;
+
+        // Blend visual properties
+        const alpha = (baseAlpha[i] * (1 - b) + depthAlpha * b) * shimmer;
+        const size = DOT_R * (1 - b) + depthSize * b;
+
+        // Skip nearly invisible
+        if (alpha < 0.02) continue;
+
+        ctx.beginPath();
+        ctx.arc(curX[i], curY[i], size, 0, Math.PI * 2);
+        ctx.fillStyle = `rgba(0,0,0,${alpha})`;
+        ctx.fill();
+      }
+    }
+
+    // ─── Loop ────────────────────────────────────────
+    function loop(time) {
+      update(time);
+      draw(time);
+      requestAnimationFrame(loop);
+    }
+    requestAnimationFrame(loop);
+  })();
+  </script>
+</body>
+</html>
